@@ -31,6 +31,8 @@ class FingerNotMatchedException(Exception):
 class NoFingerException(Exception):
     """The capture poll window elapsed with no finger contact (status 0x0007)."""
 
+class QuickTapException(Exception):
+    """The capture poll window elapsed with insufficient capture quality (status 0x0007)."""
 
 line_update_type1_devices = [
     0xB5, 0x885, 0xB3, 0x143B, 0x1055, 0xE1, 0x8B1, 0xEA, 0xE4, 0xED, 0x1825, 0x1FF5, 0x199,
@@ -266,7 +268,6 @@ class Sensor:
 
     def open(self):
         self.device_info = identify_sensor()
-        self.real_device_type = self.device_info.type
 
         # Sensor types 0xd51 (HP EliteBook 840 G5 138a:00ab, HP G6 series
         # 06cb:00b7) and 0x969 (HP ZBook Studio x360 G5 138a:00ab -- same PID,
@@ -278,24 +279,6 @@ class Sensor:
         if self.device_info.type in (0xd51, 0x969):
             logging.info('Sensor type 0x%x — aliasing to 0x199 profile' % self.device_info.type)
             self.device_info.type = 0x199
-        elif self.device_info.type == 0x199 and (
-                'FM-3439' in self.device_info.name or 'FM- 154' in self.device_info.name):
-            # After suspend/resume, 0x969 chips re-enumerate reporting sensor
-            # type 0x199 directly rather than 0x969. Without intervention the
-            # alias block above is skipped, real_device_type stays at 0x199,
-            # and capture()'s `b[0]==3` interrupt fix (which keys off
-            # real_device_type) is bypassed — so verify hangs indefinitely
-            # post-resume. The device *name* is stable across boot and resume,
-            # so we key off it: FM-3439-xxx and FM- 154-xxx are the two known
-            # 0x969 model families (HP ZBook 17 G6, ZBook Studio G5, ProBook
-            # G6). Genuine 0x199 chips (FM-3367-xxx, FM-3380-xxx, FM-155-xxx)
-            # don't match either pattern.
-            #
-            # 0xd51 users: if verify hangs after resume, please report — we
-            # may need the same treatment for 'FM-154-xxx' (no space).
-            logging.info('Sensor %s reporting 0x199 on resume — treating as 0x969'
-                         % self.device_info.name.strip())
-            self.real_device_type = 0x969
 
         logging.info('Opening sensor: %s' % self.device_info.name)
         self.type_info = SensorTypeInfo.get_by_type(self.device_info.type)
@@ -332,13 +315,11 @@ class Sensor:
         # program's 0x2f chunk; if the chip is producing a different
         # frame size, this is where the mismatch first shows up.
         logging.info(
-            'Capture geometry: real_type=0x%x spoofed_type=0x%x '
-            'lines_2d=%d repeat_multiplier=%d lines_per_frame=%d '
-            'bytes_per_line=0x%x line_width=%d '
-            'lines_per_calibration_data=%d',
-            self.real_device_type, self.device_info.type, lines_2d,
-            self.type_info.repeat_multiplier, self.lines_per_frame,
-            self.bytes_per_line, self.type_info.line_width,
+            'Capture geometry: spoofed_type=0x%x lines_2d=%d '
+            'repeat_multiplier=%d lines_per_frame=%d bytes_per_line=0x%x '
+            'line_width=%d lines_per_calibration_data=%d',
+            self.device_info.type, lines_2d, self.type_info.repeat_multiplier,
+            self.lines_per_frame, self.bytes_per_line, self.type_info.line_width,
             self.type_info.lines_per_calibration_data)
 
         factory_bits = get_factory_bits(0x0e00)
@@ -810,7 +791,7 @@ class Sensor:
                 b = usb.wait_int()
                 if b[0] == 2:
                     break
-                if b[0] == 3 and getattr(self, 'real_device_type', None) in (0xd51, 0x969):
+                if (b[0] == 3 and b[2] & 4) or b == unhexlify('0340010000'):
                     saved_b = b
                     break
 
@@ -825,7 +806,10 @@ class Sensor:
                     break
 
             res = get_prg_status2()
-            if len(res) >= 2 and unpack('<H', res[:2])[0] == 7:
+            status = unpack('<H', res[:2])[0] if len(res) >= 2 else None
+            if status == 7:
+                if len(res) > 13 and res[13] == 0x02:
+                    raise QuickTapException('Finger detected, but capture quality was insufficient')
                 raise NoFingerException('No finger detected during capture poll window')
 
             assert_status(res)
@@ -991,24 +975,13 @@ class Sensor:
 
             b = usb.wait_int()
 
-            # Both 04 000100db and 05 000100db are clean on-chip no-template
-            # results on this family, and physical 06cb:00b7 / 0xd51 firmware
-            # (57K0 FM-3439-001) emits 05 003104db. Earlier hardware evidence
-            # suggested the leading byte was subtype-specific (4 on 0x969, 5 on
-            # 0xd51), but physical 138a:00ab / 0xd51 firmware also emitted 4
-            # after reboot. Match the complete observed packets so unrelated
-            # interrupt 4/5 failures are not accidentally classified as a false
-            # negative.
-            no_template_packets = {
-                b'\x04\x00\x01\x00\xdb',
-                b'\x05\x00\x01\x00\xdb',
-                b'\x05\x00\x31\x04\xdb',
-            }
-            if (getattr(self, 'real_device_type', None) in (0xd51, 0x969)
-                    and b in no_template_packets):
+            # Interrupts beginning with 0x04 or 0x05 have been observed
+            # when the sensor reports that no enrolled template matched.
+            # Other hardware variants may use these interrupt values differently;
+            # report any unexpected returns or new no-match cases to PR #265.
+            if b[0] in (0x04, 0x05):
                 raise FingerNotMatchedException(
-                    'No-template interrupt for sensor 0x%x: %s'
-                    % (self.real_device_type, hexlify(b).decode()))
+                    'No-template interrupt: %s' % hexlify(b).decode())
 
             if b[0] != 3:
                 raise Exception('Finger not recognized: %s' % hexlify(b).decode())
@@ -1043,9 +1016,10 @@ class Sensor:
                     raise e
                 except CancelledException as e:
                     raise e
-                except NoFingerException:
-                    # On 0xd51 (e.g. 06cb:00b7), chunk 0x4e times out after ~390ms
-                    # with status 0x0007 when no finger is touching the sensor.
+                except (NoFingerException, QuickTapException):
+                    # Status 0x0007 indicates that the capture poll window elapsed
+                    # without a usable capture, either because no finger was present
+                    # or because finger contact was too brief / low quality.
                     # Re-poll immediately without sleeping 1s or emitting a false
                     # verify-retry-scan signal.
                     continue

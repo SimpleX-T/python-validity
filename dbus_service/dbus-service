@@ -181,6 +181,9 @@ class Device(dbus.service.Object):
                         '(requested_user=%s)', user)
                     self.VerifyStatus('verify-no-match', True)
             except FingerNotMatchedException:
+                logging.info(
+                    'Valid fingerprint capture matched no template (%d/%d)',
+                    max_match_attempts, max_match_attempts)
                 self.VerifyStatus('verify-no-match', True)
             except usb_core.USBError as e:
                 logging.exception(e)
